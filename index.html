@@ -1,0 +1,147 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="LQ Vocal Splitter">
+<link rel="apple-touch-icon" sizes="180x180" href="lq-vocal-splitter-icon.png">
+<title>LQ Vocal Splitter</title>
+<style>
+  [hidden]{display:none!important}
+  body{margin:0;background:#141416;color:#eee;font:16px/1.5 system-ui,sans-serif}
+  main{max-width:560px;margin:auto;padding:20px}
+  h1{font-size:1.3rem;margin:0}
+  label{display:block;margin-top:14px}
+  input{box-sizing:border-box;width:100%;padding:10px;margin-top:4px;background:#222226;color:#eee;border:1px solid #444;border-radius:4px;font-size:16px}
+  button,a.btn{display:inline-block;margin:14px 8px 0 0;padding:11px 18px;border:0;border-radius:4px;background:#ddd;color:#111;font-size:16px;text-decoration:none}
+  button:disabled{opacity:.4}
+  progress{width:100%;margin-top:14px}
+  section{margin-top:22px;border-left:4px solid;padding-left:12px}
+  audio{width:100%;margin-top:6px}
+  #green{border-color:#2fbf71} #purple{border-color:#9b6bdf}
+  small{color:#999}
+</style>
+</head>
+<body>
+<main>
+  <h1>LQ Vocal Splitter</h1>
+  <small>AI-powered audio separation &middot; runs on your device</small>
+
+  <label>MP3 file (up to 50 MB, 10 minutes) <input id="file" type="file" accept=".mp3,audio/mpeg"></label>
+  <small id="info"></small><br>
+  <button id="go">Split song</button><button id="cancel" hidden>Cancel</button>
+  <div id="status" role="status"></div>
+  <progress id="bar" max="1" hidden></progress>
+
+  <section id="green" hidden><b>Instrumental</b><audio controls></audio><a class="btn">Download MP3</a></section>
+  <section id="purple" hidden><b>Vocals</b><audio controls></audio><a class="btn">Download MP3</a></section>
+
+  <p><small>Free and private: your song never leaves this device. The AI model (by the Ultimate Vocal Remover team) is downloaded once. Keep this page open with the screen on while it works.<br>Version 0.3</small></p>
+</main>
+<script>
+const $ = id => document.getElementById(id);
+const FLAG = "lq-vs-running";
+let worker = null, lock = null, urls = [];
+
+try {
+  if (localStorage.getItem(FLAG)) {
+    $("status").textContent = "The last split stopped before finishing. If the page reloaded by itself, this device likely ran out of memory: try a shorter song or a computer.";
+    localStorage.removeItem(FLAG);
+  }
+} catch {}
+
+if (!window.WebAssembly || !window.Worker) {
+  $("status").textContent = "This browser cannot run the AI model. Please update it.";
+  $("go").disabled = true;
+}
+
+$("file").onchange = () => {
+  const f = $("file").files[0];
+  if (!f) return;
+  const text = `${f.name} · ${(f.size / 1048576).toFixed(1)} MB`;
+  $("info").textContent = text;
+  const probe = new Audio(), url = URL.createObjectURL(f);
+  probe.onloadedmetadata = () => {
+    const s = Math.round(probe.duration);
+    $("info").textContent = `${text} · ${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`;
+    URL.revokeObjectURL(url);
+  };
+  probe.onerror = () => { $("info").textContent = text + " · this file cannot be read"; URL.revokeObjectURL(url); };
+  probe.src = url;
+};
+
+function finish(message) {
+  worker?.terminate(); // also frees the model's memory
+  worker = null;
+  lock?.release().catch(() => {});
+  lock = null;
+  try { localStorage.removeItem(FLAG); } catch {}
+  $("status").textContent = message;
+  $("go").disabled = false; $("cancel").hidden = true; $("bar").hidden = true;
+}
+
+function show(id, blob, name) {
+  const box = $(id), url = URL.createObjectURL(blob);
+  urls.push(url);
+  box.querySelector("audio").src = url;
+  Object.assign(box.querySelector("a"), {href: url, download: name});
+  box.hidden = false;
+}
+
+async function decode(file) {
+  const context = new OfflineAudioContext(2, 1, 44100); // also resamples to 44.1 kHz
+  const audio = await context.decodeAudioData(await file.arrayBuffer());
+  if (audio.duration > 601) throw new Error("The song is longer than 10 minutes.");
+  const left = audio.getChannelData(0).slice();
+  const right = audio.getChannelData(audio.numberOfChannels > 1 ? 1 : 0).slice();
+  return {left, right};
+}
+
+$("go").onclick = async () => {
+  const file = $("file").files[0];
+  if (!file) return $("status").textContent = "Choose an MP3 file.";
+  if (!/\.mp3$/i.test(file.name)) return $("status").textContent = "Only MP3 files are supported.";
+  if (file.size > 50 * 1048576) return $("status").textContent = "File is larger than 50 MB.";
+
+  $("go").disabled = true; $("cancel").hidden = false; $("bar").hidden = false;
+  $("bar").removeAttribute("value");
+  $("green").hidden = $("purple").hidden = true;
+  urls.forEach(URL.revokeObjectURL); urls = [];
+  $("status").textContent = "Loading…";
+
+  const job = worker = new Worker("worker.js", {type: "module"});
+  let audio;
+  try { audio = await decode(file); }
+  catch (e) { return job === worker && finish(e.message?.includes("10 minutes") ? e.message : "This file is damaged or is not a real MP3."); }
+  if (job !== worker) return; // cancelled while decoding
+
+  try { localStorage.setItem(FLAG, "1"); } catch {}
+  navigator.wakeLock?.request("screen").then(l => job === worker ? lock = l : l.release()).catch(() => {});
+
+  job.onerror = () => finish("The AI could not start. Check your connection, or update your browser.");
+  job.onmessage = ({data}) => {
+    if (data.type === "error") return finish(data.message);
+    if (data.type === "done") {
+      const stem = file.name.replace(/\.mp3$/i, "");
+      show("green", data.instrumental, stem + "_instrumental.mp3");
+      show("purple", data.vocals, stem + "_vocals.mp3");
+      return finish("Completed");
+    }
+    let text = data.status;
+    if (data.value === null) $("bar").removeAttribute("value");
+    else { $("bar").value = data.value; text += ` · ${Math.floor(data.value * 100)}%`; }
+    if (data.remaining) text += ` · about ${Math.ceil(data.remaining / 60)} min left`;
+    $("status").textContent = text;
+  };
+  job.postMessage(audio, [audio.left.buffer, audio.right.buffer]);
+};
+
+$("cancel").onclick = () => finish("Cancelled");
+addEventListener("pagehide", () => { try { localStorage.removeItem(FLAG); } catch {} });
+
+const players = [...document.querySelectorAll("audio")];
+players.forEach(p => p.addEventListener("play", () => players.forEach(o => o !== p && o.pause())));
+</script>
+</body>
+</html>
