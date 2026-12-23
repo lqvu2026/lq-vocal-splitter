@@ -12,17 +12,21 @@ const MODELS = {
     bytes: 66759214,
     sha: "317554b07fe1ea5279a77f2b1520a41ea4b93432560c4ffd08792c30fddf9adc",
     dimF: 3072, dimT: 256, compensate: 1.022, gives: "instrumental",
+    makes: ["instrumental", "vocals"],
   },
-  phone: { // UVR-MDX-NET 3 with short chunks: about a quarter of the memory
+  phoneVocals: { // UVR-MDX-NET 3 with short chunks: about a quarter of the memory
     urls: ["seanghay/uvr_models", "Blane187/all_public_uvr_models"]
       .map(m => repo("UVR_MDXNET_3_9662.onnx", m)),
     bytes: 29704436,
     sha: "e02220e80d8253f4c2209f8924298b2b686bbdf2868b788ff5500fb9bd94aadc",
-    dimF: 2048, dimT: 128, compensate: 1.035, gives: "vocals",
+    dimF: 2048, dimT: 128, compensate: 1.035, gives: "vocals", makes: ["vocals", "instrumental"],
     // The file declares 256 time frames for its input and output; make both 128.
-    patchAt: [29704381, 29704427],
+    patchAt: [29704381, 29704427], patch: [0x80, 0x01], // 128
   },
 };
+// The dedicated instrumental model with very short chunks, so it fits in a phone's memory.
+MODELS.phoneInstrumental = {...MODELS.computer, dimT: 64, makes: ["instrumental"],
+  patchAt: [66759159, 66759205], patch: [0xc0, 0x00]}; // 64
 const say = (status, value = null) => postMessage({type: "status", status, value});
 
 async function loadModel(spec) {
@@ -99,61 +103,103 @@ async function encodeMp3(lame, label, length, sample) {
   return {blob: new Blob(parts, {type: "audio/mpeg"}), peaks};
 }
 
-onmessage = async ({data: {left, right, phone}}) => {
+// Runs one model over the whole song and returns its estimate as [left, right].
+// `limit` is an earlier instrumental estimate. Where it is quieter than this model's
+// answer, at any moment and pitch, it wins. That removes more of the leftover voice.
+async function separate(spec, mix, phone, stepName, limit) {
+  configure(spec.dimF, spec.dimT);
+  let model = await loadModel(spec);
+  if (spec.patchAt) {
+    const bytes = new Uint8Array(model);
+    for (const at of spec.patchAt) bytes.set(spec.patch, at + 3);
+  }
+  say("Starting the AI model…");
+  // Phones stay on the plain processor build: the GPU path uses far more memory in Safari.
+  const {ort, session, backend} = await createSession(model, !phone);
+  model = null;
+  const length = mix[0].length;
+  const found = [new Float32Array(length), new Float32Array(length)];
+  const input = new Float32Array(4 * DIM_F * DIM_T);
+  const piece = new Float32Array(CHUNK);
+  const other = limit && new Float32Array(input.length);
+  const chunks = Math.ceil(length / STEP);
+  const label = `Separating ${stepName} (${phone ? "phone mode" : backend})`;
+  const started = performance.now();
+
+  for (let k = 0; k < chunks; k++) {
+    postMessage({type: "status", status: label, value: k / chunks,
+      remaining: k ? (performance.now() - started) / k * (chunks - k) / 1000 : null});
+    const from = k * STEP - TRIM;
+    for (let c = 0; c < 2; c++) {
+      piece.fill(0);
+      const a = Math.max(0, from), b = Math.min(length, from + CHUNK);
+      piece.set(mix[c].subarray(a, b), a - from);
+      stft(piece, c, input);
+      if (limit) {
+        piece.fill(0);
+        for (let i = a; i < b; i++) piece[i - from] = limit[c][i] / 16384;
+        stft(piece, c, other);
+      }
+    }
+    const tensor = new ort.Tensor("float32", input, [1, 4, DIM_F, DIM_T]);
+    const result = await session.run({[session.inputNames[0]]: tensor});
+    const output = result[session.outputNames[0]];
+    const data = output.getData ? await output.getData() : output.data;
+    if (limit) {
+      const bins = DIM_F * DIM_T, scale = spec.compensate;
+      for (const re of [0, 2 * bins]) { // left, then right; imaginary parts follow real
+        for (let j = re; j < re + bins; j++) {
+          const x = other[j], y = other[j + bins];
+          if (x * x + y * y < (data[j] ** 2 + data[j + bins] ** 2) * scale * scale) {
+            data[j] = x / scale;
+            data[j + bins] = y / scale;
+          }
+        }
+      }
+    }
+    for (let c = 0; c < 2; c++) {
+      istft(data, c, piece);
+      const n = Math.min(STEP, length - k * STEP);
+      for (let i = 0; i < n; i++) found[c][k * STEP + i] = piece[TRIM + i] * spec.compensate;
+    }
+    output.dispose?.();
+  }
+  await session.release();
+  return found;
+}
+
+onmessage = async ({data: {left, right, phone, better}}) => {
   try {
     say("Loading…");
-    const spec = phone ? MODELS.phone : MODELS.computer;
-    configure(spec.dimF, spec.dimT);
-    let model = await loadModel(spec);
-    if (spec.patchAt) {
-      const bytes = new Uint8Array(model);
-      for (const at of spec.patchAt) bytes.set([0x80, 0x01], at + 3);
-    }
-    say("Starting the AI model…");
-    const {ort, session, backend} = await createSession(model, !phone);
-    model = null;
     const mix = [left, right], length = left.length;
-    const found = [new Float32Array(length), new Float32Array(length)];
-    const input = new Float32Array(4 * DIM_F * DIM_T);
-    const piece = new Float32Array(CHUNK);
-    const chunks = Math.ceil(length / STEP);
-    const label = `Separating vocals and instruments (${phone ? "phone mode" : backend})`;
-    const started = performance.now();
-
-    for (let k = 0; k < chunks; k++) {
-      postMessage({type: "status", status: label, value: k / chunks,
-        remaining: k ? (performance.now() - started) / k * (chunks - k) / 1000 : null});
-      const from = k * STEP - TRIM;
-      for (let c = 0; c < 2; c++) {
-        piece.fill(0);
-        const a = Math.max(0, from), b = Math.min(length, from + CHUNK);
-        piece.set(mix[c].subarray(a, b), a - from);
-        stft(piece, c, input);
-      }
-      const tensor = new ort.Tensor("float32", input, [1, 4, DIM_F, DIM_T]);
-      const result = await session.run({[session.inputNames[0]]: tensor});
-      const output = result[session.outputNames[0]];
-      const data = output.getData ? await output.getData() : output.data;
-      for (let c = 0; c < 2; c++) {
-        istft(data, c, piece);
-        const n = Math.min(STEP, length - k * STEP);
-        for (let i = 0; i < n; i++) found[c][k * STEP + i] = piece[TRIM + i] * spec.compensate;
-      }
-      output.dispose?.();
-    }
-    await session.release();
-
     const lame = new Function(await (await fetch(LAME)).text() + "; return lamejs;")();
-    const direct = (c, i) => found[c][i], rest = (c, i) => mix[c][i] - found[c][i];
-    const primary = spec.gives === "instrumental";
-    const instrumental = await encodeMp3(lame, "Preparing the instrumental", length, primary ? direct : rest);
-    const vocals = await encodeMp3(lame, "Preparing the vocals", length, primary ? rest : direct);
-    postMessage({type: "done", instrumental, vocals});
+    const passes = !phone ? [MODELS.computer]
+      : better ? [{...MODELS.phoneVocals, makes: ["vocals"]}, MODELS.phoneInstrumental]
+      : [MODELS.phoneVocals];
+    const tracks = {};
+    let limit = null;
+    for (const [i, spec] of passes.entries()) {
+      const stepName = passes.length > 1 ? (i ? "the instrumental, step 2 of 2" : "the vocals, step 1 of 2")
+        : "vocals and instruments";
+      const found = await separate(spec, mix, phone, stepName, limit);
+      // Remember "mix minus vocals" for the second pass, as 16-bit to save memory.
+      if (passes.length > 1 && i === 0) {
+        limit = found.map((voice, c) => Int16Array.from(voice,
+          (v, j) => Math.max(-32768, Math.min(32767, (mix[c][j] - v) * 16384))));
+      }
+      // Encode right away, so this pass's audio can be freed before the next model loads.
+      for (const name of spec.makes) {
+        const sample = name === spec.gives
+          ? (c, j) => found[c][j] : (c, j) => mix[c][j] - found[c][j];
+        tracks[name] = await encodeMp3(lame, `Preparing the ${name}`, length, sample);
+      }
+    }
+    postMessage({type: "done", ...tracks});
   } catch (e) {
     console.error(e);
     const memory = /memory|alloc|OOM/i.test(String(e?.message || e));
     postMessage({type: "error", message: memory
-      ? "This device does not have enough memory for this song. Try a shorter song or a computer."
+      ? "This device does not have enough memory for this song. Try turning off the better instrumental, or use a computer."
       : "Separation failed: " + (e?.message || e)});
   }
 };

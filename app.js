@@ -207,7 +207,7 @@ const stepFor = status => /^Separating/.test(status) ? 2 : /^Preparing/.test(sta
   : /^Starting/.test(status) ? 1 : 0;
 
 function busy(on) {
-  $("split").disabled = $("replace").disabled = on;
+  $("split").disabled = $("replace").disabled = $("better").disabled = on;
   $("cancel").hidden = !on;
 }
 
@@ -264,7 +264,7 @@ $("split").onclick = async () => {
   step(0);
   bar(null);
 
-  const job = worker = new Worker("worker.js", {type: "module"});
+  const job = worker = new Worker("worker.js?v=1.1", {type: "module"});
   let audio;
   try { audio = await decode(file); }
   catch { return job === worker && fail("This file is damaged or is not a real MP3."); }
@@ -291,7 +291,7 @@ $("split").onclick = async () => {
     if (data.remaining) text += ` · about ${Math.ceil(data.remaining / 60)} min left`;
     $("status").textContent = text;
   };
-  job.postMessage({...audio, phone: PHONE}, [audio.left.buffer, audio.right.buffer]);
+  job.postMessage({...audio, phone: PHONE, better: $("better").checked}, [audio.left.buffer, audio.right.buffer]);
 };
 
 $("cancel").onclick = () => fail("Cancelled.");
@@ -299,10 +299,16 @@ addEventListener("pagehide", () => { try { localStorage.removeItem(FLAG); } catc
 
 /* ---------- start-up checks ---------- */
 
+$("quality").hidden = !PHONE; // computers always use the dedicated instrumental model
+try { $("better").checked = localStorage.getItem("lq-vs-better") !== "no"; } catch {}
+$("better").onchange = () => {
+  try { localStorage.setItem("lq-vs-better", $("better").checked ? "yes" : "no"); } catch {}
+};
+
 try {
   const stopped = localStorage.getItem(FLAG);
   if (stopped) {
-    say(`The last split stopped at: "${stopped}". If the page reloaded by itself, this device ran out of memory. Close other apps and tabs, or use a computer.`);
+    say(`The last split stopped at: "${stopped}". If the page reloaded by itself, this device ran out of memory. Close other apps and tabs, turn off the better instrumental, or use a computer.`);
     localStorage.removeItem(FLAG);
   }
 } catch {}

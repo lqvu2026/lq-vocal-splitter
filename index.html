@@ -8,7 +8,7 @@
 <meta name="apple-mobile-web-app-title" content="LQ Vocal Splitter">
 <link rel="apple-touch-icon" sizes="180x180" href="lq-vocal-splitter-icon.png">
 <title>LQ Vocal Splitter</title>
-<link rel="stylesheet" href="style.css?v=1.0">
+<link rel="stylesheet" href="style.css?v=1.1">
 </head>
 <body>
 <header>
@@ -28,6 +28,8 @@
   <input id="file" type="file" accept=".mp3,audio/mpeg" hidden>
 
   <div id="listen" hidden><div id="original" class="track original"></div></div>
+  <label id="quality" class="check" hidden><input id="better" type="checkbox" checked>
+    Better instrumental (much slower)</label>
   <div id="actions" class="row" hidden>
     <button id="split" class="primary">Split song</button>
     <button id="cancel" hidden>Cancel</button>
@@ -52,8 +54,8 @@
 </main>
 <footer>
   <p>Private and free: your song never leaves this device and is not kept after you close the page. The AI model is downloaded once. Keep the screen on while it works.</p>
-  <p>Supported format: MP3 · Version 1.0<br>AI models by the Ultimate Vocal Remover team.</p>
+  <p>Supported format: MP3 · Version 1.1<br>AI models by the Ultimate Vocal Remover team.</p>
 </footer>
-<script type="module" src="app.js?v=1.0"></script>
+<script type="module" src="app.js?v=1.1"></script>
 </body>
 </html>
