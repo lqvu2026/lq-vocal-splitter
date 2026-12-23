@@ -37,16 +37,20 @@
   <section id="green" hidden><b>Instrumental</b><audio controls></audio><a class="btn">Download MP3</a></section>
   <section id="purple" hidden><b>Vocals</b><audio controls></audio><a class="btn">Download MP3</a></section>
 
-  <p><small>Free and private: your song never leaves this device. The AI model (by the Ultimate Vocal Remover team) is downloaded once. Keep this page open with the screen on while it works.<br>Version 0.3</small></p>
+  <p><small>Free and private: your song never leaves this device. The AI model (by the Ultimate Vocal Remover team) is downloaded once. Keep this page open with the screen on while it works.<br>Version 0.4</small></p>
 </main>
 <script>
 const $ = id => document.getElementById(id);
 const FLAG = "lq-vs-running";
+// iPads report themselves as Macs, so also look for a touch screen.
+const PHONE = /iPhone|iPad|iPod|Android/i.test(navigator.userAgent) ||
+  (/Macintosh/.test(navigator.userAgent) && navigator.maxTouchPoints > 1);
 let worker = null, lock = null, urls = [];
 
 try {
-  if (localStorage.getItem(FLAG)) {
-    $("status").textContent = "The last split stopped before finishing. If the page reloaded by itself, this device likely ran out of memory: try a shorter song or a computer.";
+  const stopped = localStorage.getItem(FLAG);
+  if (stopped) {
+    $("status").textContent = `The last split stopped at: "${stopped}". If the page reloaded by itself, this device ran out of memory. Close other apps and tabs, or use a computer.`;
     localStorage.removeItem(FLAG);
   }
 } catch {}
@@ -116,7 +120,7 @@ $("go").onclick = async () => {
   catch (e) { return job === worker && finish(e.message?.includes("10 minutes") ? e.message : "This file is damaged or is not a real MP3."); }
   if (job !== worker) return; // cancelled while decoding
 
-  try { localStorage.setItem(FLAG, "1"); } catch {}
+  try { localStorage.setItem(FLAG, "Loading"); } catch {}
   navigator.wakeLock?.request("screen").then(l => job === worker ? lock = l : l.release()).catch(() => {});
 
   job.onerror = () => finish("The AI could not start. Check your connection, or update your browser.");
@@ -129,12 +133,14 @@ $("go").onclick = async () => {
       return finish("Completed");
     }
     let text = data.status;
+    const step = data.value === null ? text : `${text} ${Math.floor(data.value * 100)}%`;
+    try { localStorage.setItem(FLAG, step); } catch {}
     if (data.value === null) $("bar").removeAttribute("value");
     else { $("bar").value = data.value; text += ` · ${Math.floor(data.value * 100)}%`; }
     if (data.remaining) text += ` · about ${Math.ceil(data.remaining / 60)} min left`;
     $("status").textContent = text;
   };
-  job.postMessage(audio, [audio.left.buffer, audio.right.buffer]);
+  job.postMessage({...audio, phone: PHONE}, [audio.left.buffer, audio.right.buffer]);
 };
 
 $("cancel").onclick = () => finish("Cancelled");

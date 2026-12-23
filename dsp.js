@@ -1,8 +1,7 @@
 // Short-time Fourier transform matching what the MDX-Net model was trained with.
-export const N_FFT = 6144, HOP = 1024, DIM_F = 3072, DIM_T = 256;
-export const CHUNK = HOP * (DIM_T - 1);
-export const TRIM = N_FFT / 2;
-export const STEP = CHUNK - 2 * TRIM;
+export const N_FFT = 6144, HOP = 1024, TRIM = N_FFT / 2;
+export let DIM_F, DIM_T, CHUNK, STEP; // set by configure() to suit the model
+let padded, acc, norm;
 
 const M = N_FFT / 3; // 2048: radix-2 core of the 3 x 2048 transform
 const win = Float32Array.from({length: N_FFT}, (_, i) => 0.5 - 0.5 * Math.cos(2 * Math.PI * i / N_FFT));
@@ -48,7 +47,16 @@ function fft(re, im, outRe, outIm, bins) {
 
 const re = new Float64Array(N_FFT), im = new Float64Array(N_FFT);
 const fr = new Float64Array(N_FFT), fi = new Float64Array(N_FFT);
-const padded = new Float32Array(CHUNK + N_FFT);
+
+export function configure(dimF, dimT) {
+  DIM_F = dimF; DIM_T = dimT;
+  CHUNK = HOP * (dimT - 1); STEP = CHUNK - 2 * TRIM;
+  padded = new Float32Array(CHUNK + N_FFT);
+  acc = new Float64Array(CHUNK + N_FFT);
+  norm = new Float64Array(CHUNK + N_FFT);
+  for (let t = 0; t < dimT; t++)
+    for (let i = 0; i < N_FFT; i++) norm[t * HOP + i] += win[i] * win[i];
+}
 
 // Writes channel `ch` (0 or 1) of a CHUNK-long signal into a [4, DIM_F, DIM_T] tensor.
 export function stft(signal, ch, out) {
@@ -67,10 +75,6 @@ export function stft(signal, ch, out) {
     }
   }
 }
-
-const acc = new Float64Array(CHUNK + N_FFT), norm = new Float64Array(CHUNK + N_FFT);
-for (let t = 0; t < DIM_T; t++)
-  for (let i = 0; i < N_FFT; i++) norm[t * HOP + i] += win[i] * win[i];
 
 export function istft(spec, ch, out) {
   const reAt = 2 * ch * DIM_F * DIM_T, imAt = reAt + DIM_F * DIM_T;

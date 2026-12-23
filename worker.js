@@ -1,30 +1,41 @@
 // Runs the whole separation off the main thread. Terminating the worker cancels.
-import {CHUNK, TRIM, STEP, DIM_F, DIM_T, stft, istft} from "./dsp.js";
+import {CHUNK, TRIM, STEP, DIM_F, DIM_T, configure, stft, istft} from "./dsp.js";
 
 const ORT = "https://cdn.jsdelivr.net/npm/onnxruntime-web@1.31.1/dist/";
 const LAME = "https://cdn.jsdelivr.net/npm/@breezystack/lamejs@1.2.7/dist/lamejs.iife.js";
-// UVR-MDX-NET Inst HQ 3, by the Ultimate Vocal Remover team.
-const MODELS = [
-  "https://huggingface.co/seanghay/uvr_models/resolve/main/UVR-MDX-NET-Inst_HQ_3.onnx",
-  "https://huggingface.co/Blane187/all_public_uvr_models/resolve/main/UVR-MDX-NET-Inst_HQ_3.onnx",
-];
-const MODEL_BYTES = 66759214;
-const MODEL_SHA = "317554b07fe1ea5279a77f2b1520a41ea4b93432560c4ffd08792c30fddf9adc";
-const COMPENSATE = 1.022;
-
+// Both models are by the Ultimate Vocal Remover team.
+const repo = (name, mirror) => `https://huggingface.co/${mirror}/resolve/main/${name}`;
+const MODELS = {
+  computer: { // UVR-MDX-NET Inst HQ 3: best quality, needs well over 1 GB of memory
+    urls: ["seanghay/uvr_models", "Blane187/all_public_uvr_models"]
+      .map(m => repo("UVR-MDX-NET-Inst_HQ_3.onnx", m)),
+    bytes: 66759214,
+    sha: "317554b07fe1ea5279a77f2b1520a41ea4b93432560c4ffd08792c30fddf9adc",
+    dimF: 3072, dimT: 256, compensate: 1.022, gives: "instrumental",
+  },
+  phone: { // UVR-MDX-NET 3 with short chunks: about a quarter of the memory
+    urls: ["seanghay/uvr_models", "Blane187/all_public_uvr_models"]
+      .map(m => repo("UVR_MDXNET_3_9662.onnx", m)),
+    bytes: 29704436,
+    sha: "e02220e80d8253f4c2209f8924298b2b686bbdf2868b788ff5500fb9bd94aadc",
+    dimF: 2048, dimT: 128, compensate: 1.035, gives: "vocals",
+    // The file declares 256 time frames for its input and output; make both 128.
+    patchAt: [29704381, 29704427],
+  },
+};
 const say = (status, value = null) => postMessage({type: "status", status, value});
 
-async function loadModel() {
+async function loadModel(spec) {
   let cache = null;
   try { cache = await caches.open("lq-vocal-splitter-model-1"); } catch {}
-  const saved = await cache?.match(MODELS[0]);
+  const saved = await cache?.match(spec.urls[0]);
   if (saved) { say("Loading the AI model…"); return saved.arrayBuffer(); }
 
-  for (const url of MODELS) {
+  for (const url of spec.urls) {
     try {
       const res = await fetch(url);
       if (!res.ok) continue;
-      const data = new Uint8Array(MODEL_BYTES);
+      const data = new Uint8Array(spec.bytes);
       const reader = res.body.getReader();
       let got = 0;
       for (;;) {
@@ -32,20 +43,20 @@ async function loadModel() {
         if (done) break;
         data.set(value, got);
         got += value.length;
-        say("Downloading the AI model (67 MB, first time only)", got / MODEL_BYTES);
+        say(`Downloading the AI model (${Math.round(spec.bytes / 1e6)} MB, first time only)`, got / spec.bytes);
       }
       const hash = [...new Uint8Array(await crypto.subtle.digest("SHA-256", data))]
         .map(b => b.toString(16).padStart(2, "0")).join("");
-      if (got !== MODEL_BYTES || hash !== MODEL_SHA) continue;
-      try { await cache?.put(MODELS[0], new Response(data)); } catch {}
+      if (got !== spec.bytes || hash !== spec.sha) continue;
+      try { await cache?.put(spec.urls[0], new Response(data)); } catch {}
       return data.buffer;
     } catch (e) { console.warn(e); }
   }
   throw new Error("The AI model could not be downloaded. Check your connection and try again.");
 }
 
-async function createSession(model) {
-  if (navigator.gpu && await navigator.gpu.requestAdapter().catch(() => null)) {
+async function createSession(model, useGpu) {
+  if (useGpu && navigator.gpu && await navigator.gpu.requestAdapter().catch(() => null)) {
     try {
       const ort = await import(ORT + "ort.webgpu.min.mjs");
       ort.env.wasm.wasmPaths = ORT;
@@ -81,18 +92,25 @@ async function encodeMp3(lame, label, length, sample) {
   return new Blob(parts, {type: "audio/mpeg"});
 }
 
-onmessage = async ({data: {left, right}}) => {
+onmessage = async ({data: {left, right, phone}}) => {
   try {
     say("Loading…");
-    const model = await loadModel();
+    const spec = phone ? MODELS.phone : MODELS.computer;
+    configure(spec.dimF, spec.dimT);
+    let model = await loadModel(spec);
+    if (spec.patchAt) {
+      const bytes = new Uint8Array(model);
+      for (const at of spec.patchAt) bytes.set([0x80, 0x01], at + 3);
+    }
     say("Starting the AI model…");
-    const {ort, session, backend} = await createSession(model);
+    const {ort, session, backend} = await createSession(model, !phone);
+    model = null;
     const mix = [left, right], length = left.length;
-    const inst = [new Float32Array(length), new Float32Array(length)];
+    const found = [new Float32Array(length), new Float32Array(length)];
     const input = new Float32Array(4 * DIM_F * DIM_T);
     const piece = new Float32Array(CHUNK);
     const chunks = Math.ceil(length / STEP);
-    const label = `Separating vocals and instruments (${backend})`;
+    const label = `Separating vocals and instruments (${phone ? "phone mode" : backend})`;
     const started = performance.now();
 
     for (let k = 0; k < chunks; k++) {
@@ -108,21 +126,21 @@ onmessage = async ({data: {left, right}}) => {
       const tensor = new ort.Tensor("float32", input, [1, 4, DIM_F, DIM_T]);
       const result = await session.run({[session.inputNames[0]]: tensor});
       const output = result[session.outputNames[0]];
-      const spec = output.getData ? await output.getData() : output.data;
+      const data = output.getData ? await output.getData() : output.data;
       for (let c = 0; c < 2; c++) {
-        istft(spec, c, piece);
+        istft(data, c, piece);
         const n = Math.min(STEP, length - k * STEP);
-        for (let i = 0; i < n; i++) inst[c][k * STEP + i] = piece[TRIM + i] * COMPENSATE;
+        for (let i = 0; i < n; i++) found[c][k * STEP + i] = piece[TRIM + i] * spec.compensate;
       }
       output.dispose?.();
     }
     await session.release();
 
     const lame = new Function(await (await fetch(LAME)).text() + "; return lamejs;")();
-    const instrumental = await encodeMp3(lame, "Preparing the instrumental", length,
-      (c, i) => inst[c][i]);
-    const vocals = await encodeMp3(lame, "Preparing the vocals", length,
-      (c, i) => mix[c][i] - inst[c][i]);
+    const direct = (c, i) => found[c][i], rest = (c, i) => mix[c][i] - found[c][i];
+    const primary = spec.gives === "instrumental";
+    const instrumental = await encodeMp3(lame, "Preparing the instrumental", length, primary ? direct : rest);
+    const vocals = await encodeMp3(lame, "Preparing the vocals", length, primary ? rest : direct);
     postMessage({type: "done", instrumental, vocals});
   } catch (e) {
     console.error(e);
