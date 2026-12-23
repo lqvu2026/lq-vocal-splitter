@@ -78,6 +78,13 @@ async function encodeMp3(lame, label, length, sample) {
   let peak = 1;
   for (let c = 0; c < 2; c++)
     for (let i = 0; i < length; i++) peak = Math.max(peak, Math.abs(sample(c, i)));
+  // Loudest value in each of 600 slices, for drawing the waveform.
+  const peaks = new Float32Array(600);
+  for (let b = 0; b < 600; b++) {
+    const end = Math.floor((b + 1) * length / 600);
+    for (let i = Math.floor(b * length / 600); i < end; i++)
+      peaks[b] = Math.max(peaks[b], Math.abs(sample(0, i)) / peak, Math.abs(sample(1, i)) / peak);
+  }
   const encoder = new lame.Mp3Encoder(2, 44100, 256);
   const parts = [], size = 1152 * 100;
   const pcm = [new Int16Array(size), new Int16Array(size)];
@@ -89,7 +96,7 @@ async function encodeMp3(lame, label, length, sample) {
     say(label, at / length);
   }
   parts.push(new Uint8Array(encoder.flush()));
-  return new Blob(parts, {type: "audio/mpeg"});
+  return {blob: new Blob(parts, {type: "audio/mpeg"}), peaks};
 }
 
 onmessage = async ({data: {left, right, phone}}) => {
